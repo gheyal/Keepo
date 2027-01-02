@@ -23,11 +23,12 @@ jobs:
       - name: Unpack the project ZIP if the sources are not committed
         run: |
           if [ ! -f settings.gradle.kts ]; then
-            zip=$(find . -maxdepth 1 -iname '*keepo*.zip' | head -n 1)
-            if [ -z "$zip" ]; then
-              echo "::error::No settings.gradle.kts and no Keepo ZIP in the repository root"
+            count=$(find . -maxdepth 1 -iname '*keepo*.zip' | wc -l)
+            if [ "$count" -ne 1 ]; then
+              echo "::error::Expected exactly one Keepo ZIP in the repository root, found $count. Delete old copies."
               exit 1
             fi
+            zip=$(find . -maxdepth 1 -iname '*keepo*.zip')
             unzip -q "$zip" -d "$RUNNER_TEMP/unpacked"
             root=$(dirname "$(find "$RUNNER_TEMP/unpacked" -name settings.gradle.kts | head -n 1)")
             cp -a "$root"/. .
@@ -46,17 +47,53 @@ jobs:
           yes | "$sdkmanager" --licenses > /dev/null || true
           "$sdkmanager" "platforms;android-35" "build-tools;34.0.0" > /dev/null
 
-      - name: Build the debug APK
-        run: bash ./gradlew :app:assembleDebug --stacktrace
+      # One signing key across builds, so a newer APK installs over the older one.
+      - name: Keep the signing key between builds
+        uses: actions/cache@v6
+        with:
+          path: ~/.android/debug.keystore
+          key: keepo-signing-key-v1
 
-      - name: Name the APK
-        run: cp app/build/outputs/apk/debug/app-debug.apk Keepo-1.0.0-debug.apk
+      # Runs only when you have added the signing secrets described in the README.
+      - name: Use your own release key
+        if: env.HAS_KEYSTORE == 'true' && github.event_name != 'pull_request'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.jks"
+          echo "KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+
+      - name: Build the optimised APK
+        id: optimised
+        continue-on-error: true
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          bash ./gradlew :app:assembleRelease --stacktrace
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk dist/Keepo-1.1.0.apk
+
+      - name: Upload the APK
+        if: steps.optimised.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: Keepo-apk
+          path: dist/Keepo-1.1.0.apk
+          if-no-files-found: error
+
+      - name: Build the debug APK (a fallback)
+        run: |
+          bash ./gradlew :app:assembleDebug --stacktrace
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk dist/Keepo-1.1.0-debug.apk
 
       - name: Upload the debug APK
         uses: actions/upload-artifact@v7
         with:
           name: Keepo-debug-apk
-          path: Keepo-1.0.0-debug.apk
+          path: dist/Keepo-1.1.0-debug.apk
           if-no-files-found: error
 
       - name: Run unit tests
@@ -70,34 +107,14 @@ jobs:
           path: app/build/reports/tests/
           if-no-files-found: ignore
 
-      # Runs only when you have added the signing secrets described in the README.
-      - name: Build the signed release APK
-        if: env.HAS_KEYSTORE == 'true' && github.event_name != 'pull_request'
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: |
-          echo "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.jks"
-          KEYSTORE_FILE="$RUNNER_TEMP/release.jks" bash ./gradlew :app:assembleRelease --stacktrace
-          cp app/build/outputs/apk/release/app-release.apk Keepo-1.0.0-release.apk
-          rm "$RUNNER_TEMP/release.jks"
-
-      - name: Upload the signed release APK
-        if: env.HAS_KEYSTORE == 'true' && github.event_name != 'pull_request'
-        uses: actions/upload-artifact@v7
-        with:
-          name: Keepo-release-apk
-          path: Keepo-1.0.0-release.apk
-          if-no-files-found: error
-
       - name: Summary
         if: always()
         run: |
           echo "### Keepo build: ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
-          if [ -f Keepo-1.0.0-debug.apk ]; then
-            echo "The APK is under **Artifacts** at the bottom of this page: Keepo-debug-apk." >> "$GITHUB_STEP_SUMMARY"
+          if [ -f dist/Keepo-1.1.0.apk ]; then
+            echo "Install **Keepo-apk** from Artifacts. Keepo-debug-apk is only a fallback." >> "$GITHUB_STEP_SUMMARY"
+          elif [ -f dist/Keepo-1.1.0-debug.apk ]; then
+            echo "The optimised build failed. Use **Keepo-debug-apk** and check that step's log." >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "No APK was produced. Open the failed step above to see the first error." >> "$GITHUB_STEP_SUMMARY"
+            echo "No APK was produced. Open the failed step to see the first error." >> "$GITHUB_STEP_SUMMARY"
           fi
