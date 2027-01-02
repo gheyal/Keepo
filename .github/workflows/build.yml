@@ -15,6 +15,8 @@ jobs:
     timeout-minutes: 45
     env:
       HAS_KEYSTORE: ${{ secrets.KEYSTORE_BASE64 != '' }}
+      # Without this the Android plugin keeps its signing key in ~/.config/.android, where the cache misses it.
+      ANDROID_USER_HOME: /home/runner/.android
     steps:
       - name: Check out
         uses: actions/checkout@v7
@@ -41,15 +43,39 @@ jobs:
           java-version: '17'
           cache: gradle
 
+      # Maven Central turns away busy shared machines such as GitHub's (error 429), so ask Google's copy first.
+      - name: Use Google's mirror of Maven Central
+        run: |
+          mkdir -p "$HOME/.gradle/init.d"
+          cat > "$HOME/.gradle/init.d/maven-mirror.gradle" <<'EOF'
+          def mirror = 'https://maven-central.storage-download.googleapis.com/maven2'
+
+          beforeSettings { settings ->
+              [settings.pluginManagement.repositories, settings.dependencyResolutionManagement.repositories].each { repos ->
+                  repos.google()
+                  repos.maven { url = mirror }
+              }
+          }
+
+          // Robolectric downloads its copy of Android by itself while the tests run.
+          allprojects {
+              tasks.withType(Test).configureEach {
+                  systemProperty 'robolectric.dependency.repo.url', mirror
+              }
+          }
+          EOF
+
       - name: Install Android SDK 35
         run: |
+          mkdir -p "$ANDROID_USER_HOME"
           sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$sdkmanager" --licenses > /dev/null || true
           "$sdkmanager" "platforms;android-35" "build-tools;34.0.0" > /dev/null
 
       # One signing key across builds, so a newer APK installs over the older one.
-      - name: Keep the signing key between builds
-        uses: actions/cache@v6
+      - name: Restore the signing key
+        id: signing-key
+        uses: actions/cache/restore@v6
         with:
           path: ~/.android/debug.keystore
           key: keepo-signing-key-v1
@@ -95,6 +121,14 @@ jobs:
           name: Keepo-debug-apk
           path: dist/Keepo-1.1.0-debug.apk
           if-no-files-found: error
+
+      # Saved before the tests, so a failing test does not lose the key.
+      - name: Save the signing key
+        if: ${{ !cancelled() && steps.signing-key.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.android/debug.keystore
+          key: keepo-signing-key-v1
 
       - name: Run unit tests
         run: bash ./gradlew :app:testDebugUnitTest --stacktrace
